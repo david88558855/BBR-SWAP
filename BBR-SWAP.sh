@@ -1,6 +1,6 @@
 #!/bin/sh
 # ==============================================================================
-#  --- 脚本名称：VPS 基础开荒脚本 (v10.1 修复版)
+#  --- 脚本名称：VPS 基础开荒脚本 (v10.2 修复版)
 # --- 适用系统：Debian 10+, Ubuntu 20+, Alpine Linux 3.15+
 # ------------------------------------------------------------------------------
 #  核心功能：
@@ -146,7 +146,6 @@ force_clean_swap() {
     if [ "$distro" = "alpine" ] && command -v rc-update >/dev/null 2>&1; then
         rc-update del swap >/dev/null 2>&1
     fi
-    # 验证
     if [ -f /swapfile ]; then
         printf " ${RED}> 清理失败: /swapfile 仍存在，请手动检查权限。${NC}\n"
         return 1
@@ -163,17 +162,26 @@ setup_swap() {
     [ -f /swapfile ] && _has_swapfile=1
     grep -q "/swapfile" /etc/fstab 2>/dev/null && _has_fstab=1
 
-    # 残留检测与强制清理
+    # 残留检测与可选清理（默认 N）
     if [ $_has_swapfile -eq 1 ] || [ $_has_fstab -eq 1 ] || [ "$_has_swapon" -gt 0 ]; then
         printf "${YELLOW}Swap : 检测到残留 - 文件: %s, fstab条目: %s, 已启用: %sMB${NC}\n" \
             "$([ $_has_swapfile -eq 1 ] && echo '存在' || echo '无')" \
             "$([ $_has_fstab -eq 1 ] && echo '存在' || echo '无')" \
             "$_has_swapon"
-        printf "是否先清理残留再进入 addswap? [Y/n]: "
+        printf "是否先清理残留再进入 addswap? [y/N]: "
         read -r clean_confirm
-        clean_confirm=${clean_confirm:-"y"}
+        clean_confirm=${clean_confirm:-"n"}
         if [ "$clean_confirm" = "y" ] || [ "$clean_confirm" = "Y" ]; then
             force_clean_swap || return
+        else
+            printf " ${YELLOW}> 已跳过清理。addswap 可能因残留文件报错，建议先清理。${NC}\n"
+            printf "是否仍要进入 addswap? [y/N]: "
+            read -r force_enter
+            force_enter=${force_enter:-"n"}
+            if [ "$force_enter" != "y" ] && [ "$force_enter" != "Y" ]; then
+                printf " ${YELLOW}> 已跳过 Swap 模块。${NC}\n"
+                return
+            fi
         fi
     fi
 
