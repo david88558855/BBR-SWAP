@@ -1,12 +1,12 @@
 #!/bin/sh
 # ==============================================================================
-#  --- 脚本名称：VPS 基础开荒脚本 (v10.0 精简修复版)
+#  --- 脚本名称：VPS 基础开荒脚本 (v10.1 修复版)
 # --- 适用系统：Debian 10+, Ubuntu 20+, Alpine Linux 3.15+
 # ------------------------------------------------------------------------------
 #  核心功能：
 #  1. 网络：开启 BBR + FQ_PIE 拥塞控制与队列调度。
-#  2. Swap：集成 spiritLHLS/addswap，并修复 Alpine 下 swap 重启失效问题。
-#  3. 时区：设置系统时区为 Asia/Shanghai。
+#  2. 时区：设置系统时区为 Asia/Shanghai。
+#  3. Swap：集成 addswap，内置残留清理 + Alpine 持久化修复。
 # ==============================================================================
 RED='\033[0;31m' GREEN='\033[0;32m' YELLOW='\033[1;33m' CYAN='\033[0;36m' NC='\033[0m'
 NEED_REBOOT=0 REBOOT_REASON=""
@@ -56,6 +56,8 @@ SWAP_STATUS="未配置"
 if [ -f /swapfile ] && grep -q "/swapfile" /etc/fstab 2>/dev/null; then
     _swap_size=$(free -m 2>/dev/null | awk '/^Swap:/{print $2}')
     SWAP_STATUS="已配置 (${_swap_size}MB)"
+elif [ -f /swapfile ]; then
+    SWAP_STATUS="${YELLOW}文件残留但未启用${NC}"
 fi
 
 CUR_TZ=$(timedatectl show --property=Timezone --value 2>/dev/null || cat /etc/timezone 2>/dev/null || echo "未知")
@@ -69,13 +71,13 @@ printf " - 发行版   : ${GREEN}%s %s${NC}\n" "$NAME" "$VERSION_ID"
 printf " - 硬件摘要 : %s 核 · %s · 内存 %s · 硬盘 %s\n" "$cpu_cores" "$_cpu_short" "$mem_total" "$disk_total"
 [ $IS_PVE -eq 1 ] && printf " - 运行环境 : ${YELLOW}PVE 宿主机${NC}\n"
 [ $HAS_BBR -eq 1 ] && printf " - 网络算法 : ${GREEN}${BBR_LABEL}${NC}\n" || printf " - 网络算法 : ${YELLOW}未开启${NC}\n"
-printf " - Swap状态 : %s\n" "$SWAP_STATUS"
 [ "$CUR_TZ" = "Asia/Shanghai" ] && printf " - 系统时区 : ${GREEN}Asia/Shanghai${NC}\n" || printf " - 系统时区 : ${YELLOW}%s${NC}\n" "$CUR_TZ"
+printf " - Swap状态 : %s\n" "$SWAP_STATUS"
 
 printf "${CYAN}[ 2. 本脚本核心功能清单 ]${NC}\n"
 printf " - 网络算法 : 开启 BBR+FQ_PIE 拥塞控制与队列调度\n"
-printf " - Swap管理 : 集成 addswap，并修复 Alpine 重启后 Swap 失效问题\n"
 printf " - 系统时区 : 设置系统时区为 Asia/Shanghai\n"
+printf " - Swap管理 : 集成 addswap，含残留清理 + Alpine 持久化修复\n"
 printf "${GREEN}==============================================================================${NC}\n\n"
 
 # ------------------------------------------------------------------------------
@@ -112,75 +114,7 @@ if [ "$bbr_confirm" = "y" ] || [ "$bbr_confirm" = "Y" ]; then
     fi
 fi
 
-# 4.2 Swap 管理 (集成 addswap + Alpine 持久化修复)
-setup_swap() {
-    if [ -f /swapfile ] && grep -q "/swapfile" /etc/fstab 2>/dev/null; then
-        printf "Swap : 检测到已存在 Swap 配置（/swapfile）。如需重新设置，请先手动删除或使用 addswap 的删除功能。\n"
-        printf "是否仍要进入 addswap 管理界面? [y/N]: "
-        read -r swap_confirm; swap_confirm=${swap_confirm:-"n"}
-        if [ "$swap_confirm" != "y" ] && [ "$swap_confirm" != "Y" ]; then return; fi
-    else
-        printf "Swap : 是否进入 addswap 交换空间管理界面? [y/N]: "
-        read -r swap_confirm; swap_confirm=${swap_confirm:-"n"}
-        if [ "$swap_confirm" != "y" ] && [ "$swap_confirm" != "Y" ]; then return; fi
-    fi
-
-    if [ "$distro" = "alpine" ]; then
-        if ! command -v bash >/dev/null 2>&1; then
-            printf " ${YELLOW}> Alpine 检测：正在安装 bash 以保障 addswap 正常运行...${NC}\n"
-            apk add --no-cache bash >/dev/null 2>&1
-        fi
-    fi
-
-    _swap_tmp="/tmp/addswap.sh"
-    _swap_url="https://raw.githubusercontent.com/spiritLHLS/addswap/main/addswap.sh"
-    printf " ${CYAN}> 正在下载 addswap.sh ...${NC}\n"
-    if curl -fsSL "$_swap_url" -o "$_swap_tmp"; then
-        chmod +x "$_swap_tmp"
-        printf " ${GREEN}> 下载成功，即将进入 addswap 中文交互界面...${NC}\n"
-        printf " ${YELLOW}提示：在 addswap 中可选择 1 添加 Swap、2 删除 Swap、3 设置 swappiness。${NC}\n"
-        sleep 1
-        sh "$_swap_tmp"
-        CHANGED=1
-
-        # ======================== Alpine 持久化修复核心 ========================
-        if [ "$distro" = "alpine" ]; then
-            printf " ${CYAN}> Alpine 检测：正在补全 Swap 开机自动启用配置...${NC}\n"
-
-            # 确保 /etc/fstab 中存在 swapfile 条目（addswap 通常已写入，此处兜底）
-            if ! grep -q "/swapfile" /etc/fstab 2>/dev/null; then
-                printf '/swapfile none swap defaults 0 0\n' >> /etc/fstab
-                printf " ${GREEN}> 已补写 /etc/fstab 中的 swapfile 条目${NC}\n"
-            else
-                printf " ${GREEN}> /etc/fstab 中已存在 swapfile 条目${NC}\n"
-            fi
-
-            # 关键一步：将 swap 服务加入 OpenRC 启动级别
-            if command -v rc-update >/dev/null 2>&1; then
-                rc-update add swap 2>/dev/null
-                printf " ${GREEN}> 已执行 rc-update add swap，Swap 将在重启后自动启用${NC}\n"
-            else
-                printf " ${YELLOW}> 警告: 未找到 rc-update，请手动执行 rc-update add swap${NC}\n"
-            fi
-
-            # 立即验证当前状态
-            _swap_now=$(free -m 2>/dev/null | awk '/^Swap:/{print $2}')
-            if [ "${_swap_now:-0}" -gt 0 ]; then
-                printf " ${GREEN}> 当前 Swap 已生效：${_swap_now}MB${NC}\n"
-            else
-                printf " ${YELLOW}> 当前 Swap 仍未激活，请检查 /swapfile 是否存在或手动执行 swapon /swapfile${NC}\n"
-            fi
-        fi
-        # =====================================================================
-
-    else
-        printf " ${RED}> 下载 addswap.sh 失败，请检查网络后重试。${NC}\n"
-    fi
-}
-
-setup_swap
-
-# 4.3 系统时区
+# 4.2 系统时区（已上移）
 printf "系统时区 : 当前为 %s，是否设置为 Asia/Shanghai? [y/N]: " "$CUR_TZ"
 read -r tz_confirm; tz_confirm=${tz_confirm:-"n"}
 if [ "$tz_confirm" = "y" ] || [ "$tz_confirm" = "Y" ]; then
@@ -197,6 +131,105 @@ if [ "$tz_confirm" = "y" ] || [ "$tz_confirm" = "Y" ]; then
         printf " ${RED}> 时区设置失败（时区数据缺失或权限不足）${NC}\n"
     fi
 fi
+
+# 4.3 Swap 管理（已下移，含残留清理）
+force_clean_swap() {
+    printf " ${CYAN}> 正在清理残留 Swap 配置...${NC}\n"
+    swapoff -a >/dev/null 2>&1
+    [ -f /swapfile ] && rm -f /swapfile
+    [ -f /swap.img ] && rm -f /swap.img
+    if [ -f /etc/fstab ]; then
+        sed -i '/^\/swapfile[[:space:]]/d' /etc/fstab
+        sed -i '/^swapfile[[:space:]]/d' /etc/fstab
+        sed -i '/^\/swap\.img[[:space:]]/d' /etc/fstab
+    fi
+    if [ "$distro" = "alpine" ] && command -v rc-update >/dev/null 2>&1; then
+        rc-update del swap >/dev/null 2>&1
+    fi
+    # 验证
+    if [ -f /swapfile ]; then
+        printf " ${RED}> 清理失败: /swapfile 仍存在，请手动检查权限。${NC}\n"
+        return 1
+    fi
+    printf " ${GREEN}> 残留清理完成${NC}\n"
+    return 0
+}
+
+setup_swap() {
+    _has_swapfile=0
+    _has_fstab=0
+    _has_swapon=$(free -m 2>/dev/null | awk '/^Swap:/{print $2}')
+    _has_swapon=${_has_swapon:-0}
+    [ -f /swapfile ] && _has_swapfile=1
+    grep -q "/swapfile" /etc/fstab 2>/dev/null && _has_fstab=1
+
+    # 残留检测与强制清理
+    if [ $_has_swapfile -eq 1 ] || [ $_has_fstab -eq 1 ] || [ "$_has_swapon" -gt 0 ]; then
+        printf "${YELLOW}Swap : 检测到残留 - 文件: %s, fstab条目: %s, 已启用: %sMB${NC}\n" \
+            "$([ $_has_swapfile -eq 1 ] && echo '存在' || echo '无')" \
+            "$([ $_has_fstab -eq 1 ] && echo '存在' || echo '无')" \
+            "$_has_swapon"
+        printf "是否先清理残留再进入 addswap? [Y/n]: "
+        read -r clean_confirm
+        clean_confirm=${clean_confirm:-"y"}
+        if [ "$clean_confirm" = "y" ] || [ "$clean_confirm" = "Y" ]; then
+            force_clean_swap || return
+        fi
+    fi
+
+    printf "Swap : 是否进入 addswap 交换空间管理界面? [y/N]: "
+    read -r swap_confirm
+    swap_confirm=${swap_confirm:-"n"}
+    if [ "$swap_confirm" != "y" ] && [ "$swap_confirm" != "Y" ]; then
+        return
+    fi
+
+    if [ "$distro" = "alpine" ]; then
+        if ! command -v bash >/dev/null 2>&1; then
+            printf " ${YELLOW}> Alpine 检测：正在安装 bash 以保障 addswap 正常运行...${NC}\n"
+            apk add --no-cache bash >/dev/null 2>&1
+        fi
+    fi
+
+    _swap_tmp="/tmp/addswap.sh"
+    _swap_url="https://raw.githubusercontent.com/spiritLHLS/addswap/main/addswap.sh"
+    printf " ${CYAN}> 正在下载 addswap.sh ...${NC}\n"
+    if curl -fsSL "$_swap_url" -o "$_swap_tmp"; then
+        chmod +x "$_swap_tmp"
+        printf " ${GREEN}> 下载成功，即将进入 addswap 中文交互界面...${NC}\n"
+        printf " ${YELLOW}提示：在 addswap 中选择 1 添加 Swap、2 删除 Swap、3 设置 swappiness。${NC}\n"
+        sleep 1
+        sh "$_swap_tmp"
+        CHANGED=1
+
+        # Alpine 持久化修复
+        if [ "$distro" = "alpine" ]; then
+            printf " ${CYAN}> Alpine 检测：正在补全 Swap 开机自动启用配置...${NC}\n"
+            if ! grep -q "/swapfile" /etc/fstab 2>/dev/null; then
+                printf '/swapfile none swap defaults 0 0\n' >> /etc/fstab
+                printf " ${GREEN}> 已补写 /etc/fstab 中的 swapfile 条目${NC}\n"
+            else
+                printf " ${GREEN}> /etc/fstab 中已存在 swapfile 条目${NC}\n"
+            fi
+            if command -v rc-update >/dev/null 2>&1; then
+                rc-update add swap >/dev/null 2>&1
+                printf " ${GREEN}> 已执行 rc-update add swap，重启后自动启用${NC}\n"
+            else
+                printf " ${YELLOW}> 警告: 未找到 rc-update，请手动执行 rc-update add swap${NC}\n"
+            fi
+            _swap_now=$(free -m 2>/dev/null | awk '/^Swap:/{print $2}')
+            if [ "${_swap_now:-0}" -gt 0 ]; then
+                printf " ${GREEN}> 当前 Swap 已生效：${_swap_now}MB${NC}\n"
+            else
+                printf " ${YELLOW}> 当前 Swap 仍未激活，请检查 /swapfile 是否存在${NC}\n"
+            fi
+        fi
+    else
+        printf " ${RED}> 下载 addswap.sh 失败，请检查网络后重试。${NC}\n"
+    fi
+}
+
+setup_swap
 
 # ------------------------------------------------------------------------------
 #  结尾提示
